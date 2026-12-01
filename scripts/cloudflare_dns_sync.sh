@@ -34,6 +34,7 @@ ZONE_NAME="titipin.me"
 ZONE_ID="81d86dfc55fb0128ad422a9776617eff"
 
 SUBDOMAINS=(
+  "titipin.me"
   "api.titipin.me"
   "mlops.titipin.me"
   "model.titipin.me"
@@ -96,5 +97,18 @@ for SUB in "${SUBDOMAINS[@]}"; do
     fi
   fi
 done
+
+# Ensure www.titipin.me CNAME -> titipin.me stays unproxied for Caddy TLS
+WWW_JSON=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?name=www.titipin.me" \
+  -H "Authorization: Bearer ${CF_TOKEN}" \
+  -H "Content-Type: application/json")
+WWW_ID=$(echo "${WWW_JSON}" | jq -r '.result[0].id // empty')
+WWW_PROXIED=$(echo "${WWW_JSON}" | jq -r '.result[0].proxied // false')
+if [[ -n "${WWW_ID}" && "${WWW_PROXIED}" == "true" ]]; then
+  curl -s -X PATCH "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${WWW_ID}" \
+    -H "Authorization: Bearer ${CF_TOKEN}" \
+    -H "Content-Type: application/json" \
+    --data '{"proxied":false,"ttl":1}' >/dev/null && echo "  [+] www.titipin.me CNAME proxied -> false [UPDATED]"
+fi
 
 echo "[+] Cloudflare DNS sync complete!"

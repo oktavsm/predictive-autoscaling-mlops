@@ -76,7 +76,10 @@ pages = {
     "Workload Injector": "injector",
 }
 with st.sidebar:
-    st.html('<p class="brand-caption">Predictive Autoscaling<br>Control Plane</p>')
+    st.html(
+        '<p class="brand-caption">Predictive Autoscaling<br>Control Plane</p>'
+        '<span class="brand-meta">K3S AWS · 60S HORIZON</span>'
+    )
     with st.container(key="workspace"):
         page_title = st.radio(
             "Workspace", list(pages), label_visibility="collapsed", width="stretch"
@@ -107,6 +110,7 @@ with st.sidebar:
         st.caption("Reads in this workspace are manual.")
     with st.expander("Connected services"):
         for name, url in (
+            ("Titip.In Web Store", "https://titipin.me"),
             ("Grafana Observability", GRAFANA_URL),
             ("MLflow Model Registry", MLFLOW_URL),
             ("MinIO / DVC Storage", MINIO_URL),
@@ -114,16 +118,21 @@ with st.sidebar:
             ("Laravel Target API", API_URL),
         ):
             st.link_button(name, url, width="stretch")
-    st.caption("Design kit v1.1.0 · Change the app menu theme, then Refresh now")
+    st.caption("Control kit v1.2.0 · Theme updates on Refresh now")
 
+subtitle = (
+    "Serving evidence, next-minute workload, and recorded scaling decisions."
+    if page == "overview"
+    else "Titipin MLOps · Operational workspace"
+)
 st.html(
     '<a class="skip-link" href="#workspace-title">Skip to content</a>'
+    '<header class="workspace-masthead">'
+    '<p class="workspace-eyebrow">Titipin MLOps · Live Kubernetes Control Plane</p>'
     f'<h1 id="workspace-title" tabindex="-1">{escape(page_title)}</h1>'
+    f'<p class="workspace-subtitle">{escape(subtitle)}</p>'
+    "</header>"
 )
-if page == "overview":
-    st.caption("Serving evidence, next-minute workload, and recorded scaling decisions.")
-else:
-    st.caption("Titipin MLOps · Operational workspace")
 
 
 def heading(label, icon, note):
@@ -417,7 +426,7 @@ def generator_status(live, profiles):
             )
             + '</p></article></div><div class="generator-metrics">'
             + "".join(
-                '<article class="generator-card"><dl>'
+                '<article class="generator-metric-cell"><dl>'
                 f'<dt class="generator-label">{label}</dt><dd>{value}</dd></dl>'
                 f'<p class="generator-description">{note}</p></article>'
                 for label, value, note in metrics
@@ -606,7 +615,13 @@ def operational_view():
                 else:
                     st.success(f"Stable distribution: PSI {score:.4f} < {threshold:g}.")
                 st.caption(
-                    f"Reference: {result.get('reference', 'configured CSV')} · {result['evaluated_cycles']} live samples"
+                    f"Reference: {result.get('reference', 'configured CSV')}"
+                    + (
+                        f" · Drift gen {result.get('drift_generation')}"
+                        if result.get("drift_generation")
+                        else ""
+                    )
+                    + f" · {result['evaluated_cycles']} live samples"
                 )
                 table(
                     [
@@ -730,6 +745,8 @@ def operational_view():
                         st.caption(
                             f"Serving: {health.get('model_version', 'Unknown')} · {'Ready' if health.get('model_ready') else 'Unavailable'}"
                         )
+                    else:
+                        st.caption("Standby candidate · Evaluated on shared holdout")
         st.link_button("Open MLflow registry", MLFLOW_URL, width="stretch")
         with st.container(key="panel-lineage"):
             heading(

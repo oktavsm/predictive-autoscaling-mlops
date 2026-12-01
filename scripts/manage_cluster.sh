@@ -13,11 +13,21 @@ INSTANCES_FILE="${CONFIG_DIR}/cluster-instances.json"
 REGION="us-east-1"
 
 ACTION="${1:-status}"
+shift || true
+EXTRA_ARGS=("$@")
+
+has_flag() {
+  local needle="$1"
+  for arg in "${EXTRA_ARGS[@]:-}"; do
+    [[ "$arg" == "$needle" ]] && return 0
+  done
+  return 1
+}
 
 check_config() {
   if [[ ! -f "${INSTANCES_FILE}" ]]; then
     echo "[-] ERROR: Config file not found at ${INSTANCES_FILE}."
-    echo "    Please run scripts/provision_aws_vms.sh first."
+    echo "    Please run 'make cluster-up' (or scripts/provision_aws_vms.sh) first."
     exit 1
   fi
 }
@@ -197,12 +207,15 @@ kubectl -n monitoring wait --for=condition=Ready pod -l app.kubernetes.io/name=p
 
 echo "  [*] MLOps Control Center (Dashboard, Inference, MLflow)..."
 kubectl -n mlops rollout status deployment/mlops-mlflow --timeout=90s >/dev/null 2>&1 || true
+kubectl -n titipin rollout status deployment/laravel-backend --timeout=90s >/dev/null 2>&1 || true
+kubectl -n titipin rollout status deployment/titipin-frontend --timeout=90s >/dev/null 2>&1 || true
 kubectl -n mlops rollout status deployment/mlops-inference --timeout=90s >/dev/null 2>&1 || true
 kubectl -n mlops rollout status deployment/mlops-dashboard --timeout=90s >/dev/null 2>&1 || true
 EOF
 
   # Verify Public HTTPS Endpoints
   echo "[8/8] Verifying public HTTPS endpoints..."
+  wait_for_url "https://titipin.me" "Web Frontend" 200 || true
   wait_for_url "https://api.titipin.me" "Backend API" 200 || true
   wait_for_url "https://mlops.titipin.me" "MLOps Dashboard" 200 || true
   wait_for_url "https://model.titipin.me/health" "Inference Engine" 200 || true
@@ -217,6 +230,7 @@ EOF
 
   echo "======================================================================"
   echo "[READY] ALL SERVICES AND DASHBOARDS ARE READY!"
+  echo "   Web Frontend   : https://titipin.me"
   echo "   Control Center : https://mlops.titipin.me"
   echo "   Backend API    : https://api.titipin.me"
   echo "   Inference API  : https://model.titipin.me/health"
@@ -246,32 +260,103 @@ do_stop() {
   echo "======================================================================"
 }
 
-do_destroy() {
-  get_instance_ids
-  echo "[WARNING] You are about to TERMINATE all 3 instances permanently!"
-  read -p "Are you sure? (type 'yes' to proceed): " CONFIRM
-  if [[ "${CONFIRM}" == "yes" ]]; then
-    echo "Terminating instances..."
-    aws ec2 terminate-instances --region "${REGION}" --instance-ids "${CP_ID}" "${W1_ID}" "${W2_ID}"
-    rm -f "${INSTANCES_FILE}"
-    echo "Instances terminated and config removed."
-  else
-    echo "Aborted."
+do_up() {
+  if [[ -f "${INSTANCES_FILE}" ]]; then
+    do_start
+    return 0
   fi
+  echo "======================================================================"
+  echo "[EPHEMERAL UP] Provisioning + Bootstrapping + Restoring Titip.In MLOps"
+  echo "======================================================================"
+  bash "${REPO_ROOT}/scripts/provision_aws_vms.sh"
+  bash "${REPO_ROOT}/scripts/bootstrap_k3s_cluster.sh"
+  bash "${REPO_ROOT}/scripts/deploy_cluster_workloads.sh"
+  bash "${REPO_ROOT}/scripts/setup_caddy.sh"
+  bash "${REPO_ROOT}/scripts/restore_cluster_data.sh"
+
+  echo "[+] Verifying public HTTPS endpoints..."
+  wait_for_url "https://titipin.me" "Web Frontend" 200 || true
+  wait_for_url "https://api.titipin.me" "Backend API" 200 || true
+  wait_for_url "https://mlops.titipin.me" "MLOps Dashboard" 200 || true
+  wait_for_url "https://model.titipin.me/health" "Inference Engine" 200 || true
+  wait_for_url "https://grafana.titipin.me" "Grafana UI" 200 || true
+  wait_for_url "https://mlflow.titipin.me" "MLflow Registry" 200 || true
+  wait_for_url "https://minio.titipin.me" "MinIO Console" 200 || true
+  wait_for_url "https://storage.titipin.me" "MinIO S3 Storage" 403 || true
+}
+
+do_destroy() {
+  local all_ids=""
+  if [[ -f "${INSTANCES_FILE}" ]]; then
+    get_instance_ids
+    all_ids="${CP_ID} ${W1_ID} ${W2_ID}"
+  else
+    all_ids=$(aws ec2 describe-instances --region "${REGION}" \
+      --filters "Name=tag:Project,Values=titipin-mlops" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+      --query "Reservations[].Instances[].InstanceId" --output text 2>/dev/null || true)
+  fi
+
+  if [[ -z "${all_ids// /}" || "${all_ids}" == "None" ]]; then
+    rm -f "${INSTANCES_FILE}"
+    echo "[*] No active or stopped titipin-mlops instances found in ${REGION} (0 EBS)."
+    return 0
+  fi
+
+  local CONFIRM=""
+  if has_flag "--yes" || has_flag "-y"; then
+    CONFIRM="yes"
+  else
+    echo "[WARNING] You are about to TERMINATE all 3 MLOps instances permanently (${all_ids})!"
+    read -r -p "Are you sure? (type 'yes' to proceed): " CONFIRM
+  fi
+
+  if [[ "${CONFIRM}" != "yes" ]]; then
+    echo "Aborted."
+    return 0
+  fi
+
+  if ! has_flag "--no-backup" && [[ -f "${INSTANCES_FILE}" ]]; then
+    local cp_state
+    cp_state=$(aws ec2 describe-instances --region "${REGION}" --instance-ids "${CP_ID}" --query "Reservations[0].Instances[0].State.Name" --output text 2>/dev/null || true)
+    if [[ "${cp_state}" == "running" ]]; then
+      echo "[1/3] Running full backup (DB + SQLite + MinIO -> S3) before terminating..."
+      if ! "${REPO_ROOT}/scripts/backup_cluster_data.sh"; then
+        echo "[-] Backup FAILED! Aborting destroy to protect cluster data. Pass --no-backup to force." >&2
+        return 1
+      fi
+    fi
+  fi
+
+  echo "[2/3] Pausing traffic generator on cp-bcc..."
+  ssh -o ConnectTimeout=5 -o BatchMode=yes cp-bcc "sudo systemctl stop titipin-traffic-generator" 2>/dev/null || true
+
+  echo "[3/3] Terminating instances & deleting 90 GB EBS: ${all_ids}..."
+  # shellcheck disable=SC2086
+  aws ec2 terminate-instances --region "${REGION}" --instance-ids ${all_ids} >/dev/null
+  # shellcheck disable=SC2086
+  aws ec2 wait instance-terminated --region "${REGION}" --instance-ids ${all_ids}
+  rm -f "${INSTANCES_FILE}"
+  echo "[+] All 3 instances terminated and 90 GB EBS deleted (0 idle EBS cost)."
 }
 
 do_backup() {
   "${REPO_ROOT}/scripts/backup_cluster_data.sh"
 }
 
+do_restore() {
+  "${REPO_ROOT}/scripts/restore_cluster_data.sh"
+}
+
 case "${ACTION}" in
+  up)      do_up ;;
   start)   do_start ;;
   stop)    do_stop ;;
   status)  do_status ;;
   backup)  do_backup ;;
+  restore) do_restore ;;
   destroy) do_destroy ;;
   *)
-    echo "Usage: $0 {start|stop|status|backup|destroy}"
+    echo "Usage: $0 {up|start|stop|status|backup|restore|destroy [--yes] [--no-backup]}"
     exit 1
   ;;
 esac

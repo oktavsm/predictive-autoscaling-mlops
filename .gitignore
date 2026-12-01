@@ -34,3 +34,4 @@ models/*.pkl
 
 
 /backups/
+.playwright-mcp/

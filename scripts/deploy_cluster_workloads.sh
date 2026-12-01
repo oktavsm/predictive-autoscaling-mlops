@@ -7,23 +7,35 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Load environment variables if available
-if [[ -f "${REPO_ROOT}/.env" ]]; then
-  set -a
-  source <(grep -v '^#' "${REPO_ROOT}/.env" | grep -v '^\s*$')
-  set +a
-fi
+# Load environment variables if available (.env.secrets first, then .env overrides)
+for envfile in "${REPO_ROOT}/.env.secrets" "${REPO_ROOT}/.env"; do
+  if [[ -f "${envfile}" ]]; then
+    set -a
+    source <(grep -v '^#' "${envfile}" | grep -v '^\s*$')
+    set +a
+  fi
+done
 
 DB_USER="${DB_USERNAME:-titipin_user}"
 DB_PASS="${DB_PASSWORD:-$(openssl rand -hex 16)}"
 DB_NAME="${DB_DATABASE:-titipin_db}"
 MINIO_USER="${MINIO_ROOT_USER:-titipin_minio}"
 MINIO_PASS="${MINIO_ROOT_PASSWORD:-$(openssl rand -hex 16)}"
+GRAFANA_USER="${GRAFANA_ADMIN_USER:-admin}"
+GRAFANA_PASS="${GRAFANA_ADMIN_PASSWORD:-$(openssl rand -hex 16)}"
 APP_SECRET_KEY="${APP_KEY:-base64:$(openssl rand -base64 32)}"
 OP_TOKEN="${OPERATOR_API_TOKEN:-$(openssl rand -hex 16)}"
 SVC_TOKEN="${SERVICE_API_TOKEN:-$(openssl rand -hex 16)}"
 AWS_KEY="${AWS_ACCESS_KEY_ID:-${MINIO_USER}}"
 AWS_SECRET="${AWS_SECRET_ACCESS_KEY:-${MINIO_PASS}}"
+FE_URL="${FRONTEND_URL:-https://titipin.me}"
+FE_URL_2="${FRONTEND_URL_2:-https://www.titipin.me}"
+SESS_DOMAIN="${SESSION_DOMAIN:-titipin.me}"
+SANCTUM_DOMAINS="${SANCTUM_STATEFUL_DOMAINS:-titipin.me,www.titipin.me,api.titipin.me}"
+FS_DISK="${FILESYSTEM_DISK:-s3}"
+S3_BUCKET="${AWS_BUCKET:-titipin-bucket}"
+S3_ENDPOINT="${AWS_ENDPOINT:-http://minio:9000}"
+S3_PUBLIC_URL="${AWS_URL:-https://storage.titipin.me/titipin-bucket}"
 
 CONFIG_DIR="${HOME}/.config/titipin-mlops"
 INSTANCES_FILE="${CONFIG_DIR}/cluster-instances.json"
@@ -71,6 +83,10 @@ kubectl -n titipin create secret generic titipin-app-env \\
   --from-literal=APP_KEY="${APP_SECRET_KEY}" \\
   --from-literal=APP_DEBUG="false" \\
   --from-literal=APP_URL=https://api.titipin.me \\
+  --from-literal=FRONTEND_URL="${FE_URL}" \\
+  --from-literal=FRONTEND_URL_2="${FE_URL_2}" \\
+  --from-literal=SESSION_DOMAIN="${SESS_DOMAIN}" \\
+  --from-literal=SANCTUM_STATEFUL_DOMAINS="${SANCTUM_DOMAINS}" \\
   --from-literal=DB_CONNECTION=pgsql \\
   --from-literal=DB_HOST=db \\
   --from-literal=DB_PORT=5432 \\
@@ -79,9 +95,18 @@ kubectl -n titipin create secret generic titipin-app-env \\
   --from-literal=DB_PASSWORD="${DB_PASS}" \\
   --from-literal=REDIS_HOST=redis \\
   --from-literal=REDIS_PORT=6379 \\
+  --from-literal=CACHE_STORE=redis \\
   --from-literal=CACHE_DRIVER=redis \\
   --from-literal=SESSION_DRIVER=redis \\
   --from-literal=QUEUE_CONNECTION=redis \\
+  --from-literal=FILESYSTEM_DISK="${FS_DISK}" \\
+  --from-literal=AWS_ACCESS_KEY_ID="${AWS_KEY}" \\
+  --from-literal=AWS_SECRET_ACCESS_KEY="${AWS_SECRET}" \\
+  --from-literal=AWS_DEFAULT_REGION=us-east-1 \\
+  --from-literal=AWS_BUCKET="${S3_BUCKET}" \\
+  --from-literal=AWS_ENDPOINT="${S3_ENDPOINT}" \\
+  --from-literal=AWS_USE_PATH_STYLE_ENDPOINT=true \\
+  --from-literal=AWS_URL="${S3_PUBLIC_URL}" \\
   --dry-run=client -o yaml | kubectl apply -f -
 
 # mlops secrets
@@ -104,32 +129,57 @@ set -eu
 cd ~/mlops
 kubectl apply -f infrastructure/kubernetes/dependencies.yaml
 
+# Re-apply real secrets so placeholder values inside dependencies.yaml do not overwrite .env.secrets
+kubectl -n titipin create secret generic titipin-infra-secret \\
+  --from-literal=DB_USERNAME="${DB_USER}" \\
+  --from-literal=DB_PASSWORD="${DB_PASS}" \\
+  --from-literal=DB_DATABASE="${DB_NAME}" \\
+  --from-literal=MINIO_ROOT_USER="${MINIO_USER}" \\
+  --from-literal=MINIO_ROOT_PASSWORD="${MINIO_PASS}" \\
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n titipin delete pod -l app=postgres --ignore-not-found=true >/dev/null 2>&1 || true
+kubectl -n titipin delete pod -l app=minio --ignore-not-found=true >/dev/null 2>&1 || true
+
 echo "Waiting for postgres & minio pods to be Ready..."
 kubectl -n titipin wait --for=condition=Ready pod -l app=postgres --timeout=180s
 kubectl -n titipin wait --for=condition=Ready pod -l app=redis --timeout=180s
 kubectl -n titipin wait --for=condition=Ready pod -l app=minio --timeout=180s
 EOF
 
-# 4. Initialize MinIO S3 Buckets
+# 4. Initialize MinIO S3 Buckets (via SSH tunnel so cp doesn't need awscli)
 echo "[4/8] Initializing MinIO S3 Buckets (mlops-dvc, titipin, mlflow)..."
-ssh cp bash -s <<EOF
+ssh cp bash -s <<'EOF'
 set -eu
 until nc -zv -w 3 127.0.0.1 30900 2>/dev/null; do
   echo "Waiting for MinIO NodePort 30900..."
   sleep 2
 done
+EOF
+
+MINIO_LOCAL_PORT=39000
+ssh -fN -o ExitOnForwardFailure=yes -L "${MINIO_LOCAL_PORT}:127.0.0.1:30900" cp
+MINIO_TUNNEL_PID=$(pgrep -n -f "ssh -fN -o ExitOnForwardFailure=yes -L ${MINIO_LOCAL_PORT}:127.0.0.1:30900 cp" || true)
+cleanup_minio_tunnel() {
+  if [[ -n "${MINIO_TUNNEL_PID:-}" ]]; then
+    kill "${MINIO_TUNNEL_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup_minio_tunnel EXIT
 
 export AWS_ACCESS_KEY_ID="${AWS_KEY}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET}"
 export AWS_DEFAULT_REGION=us-east-1
 
-aws --endpoint-url http://127.0.0.1:30900 s3 mb s3://mlops-dvc || true
-aws --endpoint-url http://127.0.0.1:30900 s3 mb s3://titipin || true
-aws --endpoint-url http://127.0.0.1:30900 s3 mb s3://mlflow || true
+aws --endpoint-url "http://127.0.0.1:${MINIO_LOCAL_PORT}" s3 mb s3://mlops-dvc || true
+aws --endpoint-url "http://127.0.0.1:${MINIO_LOCAL_PORT}" s3 mb s3://titipin || true
+aws --endpoint-url "http://127.0.0.1:${MINIO_LOCAL_PORT}" s3 mb s3://mlflow || true
+aws --endpoint-url "http://127.0.0.1:${MINIO_LOCAL_PORT}" s3 mb "s3://${S3_BUCKET}" || true
 
 echo "MinIO buckets ready:"
-aws --endpoint-url http://127.0.0.1:30900 s3 ls
-EOF
+aws --endpoint-url "http://127.0.0.1:${MINIO_LOCAL_PORT}" s3 ls
+cleanup_minio_tunnel
+trap - EXIT
 
 # 5. Deploy Helm Observability (kube-prometheus-stack)
 echo "[5/8] Deploying Prometheus & Grafana Observability..."
@@ -151,25 +201,33 @@ sed -i "s|<CP_PRIVATE_IP>|${CP_PRIV}|g" infrastructure/monitoring/monitoring-val
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts || true
 helm repo update
 
-# Install or upgrade kube-prometheus-stack
+# Install or upgrade kube-prometheus-stack with fixed Grafana credentials from .env
 helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
   --namespace monitoring \
   --values infrastructure/monitoring/monitoring-values.yaml \
+  --set grafana.adminUser="${GRAFANA_USER}" \
+  --set grafana.adminPassword="${GRAFANA_PASS}" \
   --timeout 300s
+
+# Ensure live Grafana DB password stays synced on upgrades
+kubectl -n monitoring rollout status deployment/monitoring-grafana --timeout=180s || true
+kubectl -n monitoring exec deployment/monitoring-grafana -c grafana -- \
+  grafana cli admin reset-admin-password "${GRAFANA_PASS}" >/dev/null 2>&1 || true
 
 # Apply custom dashboards and alert rules
 kubectl apply -f infrastructure/monitoring/dashboards/grafana-dashboard-configmap.yaml || true
 kubectl apply -f infrastructure/monitoring/rules/mlops-alerts.yaml || true
 EOF
 
-# 6. Deploy Backend Laravel Workload
-echo "[6/8] Deploying Laravel Backend Workload & Running Migrations..."
+# 6. Deploy Backend Laravel & Frontend Web Workloads
+echo "[6/8] Deploying Laravel Backend & Web Frontend Workloads..."
 ssh cp bash -s <<'EOF'
 set -eu
 cd ~/mlops
 
 kubectl apply -f infrastructure/kubernetes/backend-config.yaml
 kubectl apply -f infrastructure/kubernetes/backend.yaml
+kubectl apply -f infrastructure/kubernetes/frontend.yaml
 kubectl apply -f infrastructure/kubernetes/hpa.yaml
 
 # Run migration job
@@ -178,8 +236,9 @@ kubectl apply -f infrastructure/kubernetes/migrate.yaml
 echo "Waiting for database migration to complete..."
 kubectl -n titipin wait --for=condition=complete job/titipin-migrate --timeout=180s || echo "Migration job still running or completed."
 
-echo "Waiting for laravel-backend deployment to be available..."
+echo "Waiting for laravel-backend and titipin-frontend deployments to be available..."
 kubectl -n titipin rollout status deployment/laravel-backend --timeout=180s
+kubectl -n titipin rollout status deployment/titipin-frontend --timeout=180s
 EOF
 
 # 7. Deploy MLOps Stack (Dashboard, Inference, MLflow, CT Job)
@@ -229,9 +288,10 @@ kubectl -n mlops create configmap mlops-ct-code-hardening-20261013-0458 \
 kubectl apply -f infrastructure/kubernetes/mlops/03-inference-deployment.yaml
 kubectl apply -f infrastructure/kubernetes/mlops/04-inference-service.yaml
 
-# ConfigMap for Streamlit Dashboard Code (all 6 files)
+# ConfigMap for Streamlit Dashboard Code (all 7 files matching 05-dashboard-deployment.yaml)
 kubectl -n mlops create configmap mlops-dashboard-code \
   --from-file=app.py=src/dashboard/app.py \
+  --from-file=overview.py=src/dashboard/overview.py \
   --from-file=cluster.py=src/dashboard/cluster.py \
   --from-file=cluster.js=src/dashboard/assets/cluster.js \
   --from-file=cluster.css=src/dashboard/assets/cluster.css \

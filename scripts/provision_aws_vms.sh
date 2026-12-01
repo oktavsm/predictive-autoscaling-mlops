@@ -10,7 +10,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 REGION="us-east-1"
 KEY_NAME="oktaavsm"
-UBUNTU_AMI="ami-062944a84867f2386" # Ubuntu 22.04 LTS Jammy amd64
+UBUNTU_AMI=$(aws ssm get-parameter --region "${REGION}" \
+  --name "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp3/ami-id" \
+  --query "Parameter.Value" --output text 2>/dev/null || echo "ami-062944a84867f2386")
+[[ -z "${UBUNTU_AMI}" || "${UBUNTU_AMI}" == "None" ]] && UBUNTU_AMI="ami-062944a84867f2386"
 
 CONFIG_DIR="${HOME}/.config/titipin-mlops"
 mkdir -p "${CONFIG_DIR}"
@@ -172,8 +175,16 @@ import re
 path = '${SSH_CONFIG}'
 with open(path, 'r') as f:
     content = f.read()
-pattern = r'(?m)^Host\s+(cp|w1|w2)\b[\s\S]*?(?=^Host\s+|\Z)'
+pattern = r'(?m)^Host\s+(cp|w1|w2)\s*$\n[\s\S]*?(?=^Host\s+|\Z)'
 cleaned = re.sub(pattern, '', content).strip()
+if not re.search(r'(?m)^Host\s+cp-bcc\s*$', cleaned):
+    cleaned = '''Host cp-bcc
+  HostName proxy.bccdev.id
+  Port 11049
+  User dev
+  IdentityFile ~/.ssh/id_ed25519
+
+''' + cleaned
 with open(path, 'w') as f:
     f.write(cleaned + '\n\n')
 "
@@ -184,6 +195,7 @@ Host cp
   HostName ${CP_PUBLIC_IP}
   User ubuntu
   Port 22
+  ProxyJump cp-bcc
   IdentityFile ~/.ssh/id_ed25519
   StrictHostKeyChecking accept-new
 
@@ -191,6 +203,7 @@ Host w1
   HostName ${W1_PUBLIC_IP}
   User ubuntu
   Port 22
+  ProxyJump cp-bcc
   IdentityFile ~/.ssh/id_ed25519
   StrictHostKeyChecking accept-new
 
@@ -198,6 +211,7 @@ Host w2
   HostName ${W2_PUBLIC_IP}
   User ubuntu
   Port 22
+  ProxyJump cp-bcc
   IdentityFile ~/.ssh/id_ed25519
   StrictHostKeyChecking accept-new
 EOF

@@ -1,4 +1,4 @@
-.PHONY: help venv install check lint test port-forward kill-pf workload-spike workload-sequence ingest preprocess auto-ingest auto-ingest-24h preview dvc-push dvc-pull dvc-status sync-data minio-console train mlflow-ui security-scan xai-audit demo-spike demo-live clean latex-build latex-run latex-watch latex-docker-build latex-docker-run latex-clean latex-clean-deps cluster-status cluster-start cluster-stop cluster-backup cluster-sync-dns cluster-ssh-cp cluster-ssh-w1 cluster-ssh-w2 cluster-nodes cluster-pods
+.PHONY: help venv install check lint test port-forward kill-pf workload-spike workload-sequence ingest preprocess auto-ingest auto-ingest-24h preview dvc-push dvc-pull dvc-status sync-data minio-console train mlflow-ui security-scan xai-audit demo-spike demo-live clean latex-build latex-run latex-watch latex-docker-build latex-docker-run latex-clean latex-clean-deps cluster-status cluster-up cluster-start cluster-stop cluster-backup cluster-restore cluster-destroy cluster-sync-dns cluster-ssh-cp cluster-ssh-w1 cluster-ssh-w2 cluster-nodes cluster-pods
 
 PYTHON ?= python3
 VENV ?= .venv
@@ -245,6 +245,9 @@ demo-live:
 cluster-status:
 	@bash scripts/manage_cluster.sh status
 
+cluster-up:
+	@bash scripts/manage_cluster.sh up
+
 cluster-start:
 	@bash scripts/manage_cluster.sh start
 
@@ -253,6 +256,12 @@ cluster-stop:
 
 cluster-backup:
 	@bash scripts/backup_cluster_data.sh
+
+cluster-restore:
+	@bash scripts/restore_cluster_data.sh
+
+cluster-destroy:
+	@bash scripts/manage_cluster.sh destroy
 
 cluster-sync-dns:
 	@bash scripts/cloudflare_dns_sync.sh

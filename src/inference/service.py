@@ -173,15 +173,20 @@ def load_model_from_registry(strict: bool = False) -> bool:
         version = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
         uri = f"models:/{MODEL_NAME}/{version.version}"
         loaded = mlflow.pyfunc.load_model(uri)
-        run = client.get_run(version.run_id)
+        try:
+            run = client.get_run(version.run_id)
+            algo = run.data.params.get("model_type", "Unknown")
+        except Exception:
+            algo = dict(getattr(version, "tags", {}) or {}).get("model_type", "Unknown")
         model_store.update(
             model=loaded,
             model_uri=uri,
             version=f"v{version.version}",
-            model_algorithm=run.data.params.get("model_type", "Unknown"),
+            model_algorithm=algo,
             loaded_at=datetime.now(timezone.utc).isoformat(),
             load_time_ms=round((time.perf_counter() - t0) * 1000, 2),
         )
+        _sync_active_reference_from_minio()
         return True
     except Exception:
         logger.warning("Registry load failed; retaining the currently serving model.")
@@ -608,16 +613,20 @@ def get_scaling_decisions() -> List[Dict[str, Any]]:
 
 
 def compute_psi_between(
-    expected: np.ndarray, actual: np.ndarray, num_bins: int = 10, epsilon: float = 1e-4
+    expected: np.ndarray, actual: np.ndarray, num_bins: int = 6, epsilon: float = 0.02
 ) -> float:
-    """Calculates Population Stability Index between two 1D numeric distributions."""
+    """Calculates smoothed equal-width PSI bounded by [P2, P98] of expected baseline."""
+    expected = expected[np.isfinite(expected)]
+    actual = actual[np.isfinite(actual)]
     if len(expected) == 0 or len(actual) == 0:
         return 0.0
-    percentiles = np.linspace(0, 100, num_bins + 1)
-    bin_edges = np.percentile(expected, percentiles)
-    bin_edges = np.unique(bin_edges)
-    if len(bin_edges) < 2:
-        bin_edges = np.array([float(expected.min()) - 1e-5, float(expected.max()) + 1e-5])
+    lo, hi = np.percentile(expected, [2, 98])
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+        lo = float(np.min(expected)) - 1e-5
+        hi = float(np.max(expected)) + 1e-5
+    if hi <= lo:
+        hi = lo + 1e-5
+    bin_edges = np.linspace(lo, hi, max(2, num_bins) + 1)
     bin_edges[0] = -np.inf
     bin_edges[-1] = np.inf
 
@@ -633,10 +642,48 @@ def compute_psi_between(
     return float(max(0.0, psi_val))
 
 
+def _active_reference_target() -> Path:
+    default_target = Path(
+        os.getenv("DRIFT_ACTIVE_REFERENCE_PATH", "/var/lib/mlops/active_reference.csv")
+    )
+    return default_target
+
+
+def _resolve_drift_reference_path() -> Path:
+    active = _active_reference_target()
+    if active.exists() and active.stat().st_size > 0:
+        return active
+    return Path(os.getenv("DRIFT_REFERENCE_PATH", "/app/data/processed/metrics_demo_processed.csv"))
+
+
+def _sync_active_reference_from_minio() -> bool:
+    """Pull active champion drift reference from MinIO when persistent state dir exists."""
+    target = _active_reference_target()
+    if not (os.getenv("OPERATIONS_DB_PATH") or target.parent.exists()):
+        return False
+    try:
+        from src.data.minio_sync import get_minio_client
+
+        client, bucket = get_minio_client()
+        response = client.get_object(bucket, "reference/active_reference.csv")
+        data = response.read()
+        response.close()
+        response.release_conn()
+        if not data:
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".csv.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(target)
+        return True
+    except Exception:
+        return False
+
+
 @app.get("/monitoring/drift")
 def evaluate_telemetry_drift() -> Dict[str, Any]:
-    """Compare observed scaler samples with the configured reference CSV."""
-    path = Path(os.getenv("DRIFT_REFERENCE_PATH", "/app/data/processed/metrics_demo_processed.csv"))
+    """Compare observed scaler samples with the active champion reference CSV."""
+    path = _resolve_drift_reference_path()
     features = {
         "request_rate": "input_rps",
         "php_cpu_cores": "input_cpu",
@@ -644,7 +691,7 @@ def evaluate_telemetry_drift() -> Dict[str, Any]:
         "php_memory_mb": "input_memory_mb",
         "rps_roll_mean_60s": "input_rps_roll_mean_60s",
     }
-    rows = list(scaling_decisions_ring)
+    rows = list(scaling_decisions_ring)[:16]
     result = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "psi_score": None,
@@ -654,6 +701,7 @@ def evaluate_telemetry_drift() -> Dict[str, Any]:
         "status": "WAITING_FOR_SAMPLES",
         "monitored_features": {},
         "reference": path.name,
+        "drift_generation": workload_coordinator.get("drift_generation", 0),
     }
     if len(rows) < 3:
         return result
@@ -813,19 +861,31 @@ def _sync_live_ingestion_and_mlflow(force: bool = False):
         )
         history = []
         for version in versions[:15]:
-            run = client.get_run(version.run_id)
-            mae = run.data.metrics.get("val_mae")
+            tags = dict(getattr(version, "tags", {}) or {})
+            try:
+                run = client.get_run(version.run_id)
+                mae = run.data.metrics.get("val_mae")
+                algo = run.data.params.get("model_type", tags.get("model_type", "Unknown"))
+                metrics_map = dict(run.data.metrics)
+                ts_ms = run.info.start_time
+            except Exception:
+                raw_mae = tags.get("candidate_mae")
+                try:
+                    mae = float(raw_mae) if raw_mae is not None else None
+                except (TypeError, ValueError):
+                    mae = None
+                algo = tags.get("model_type", "Unknown")
+                metrics_map = {"val_mae": mae} if mae is not None else {}
+                ts_ms = getattr(version, "creation_timestamp", None) or int(time.time() * 1000)
             history.append(
                 {
                     "version": str(version.version),
                     "run_id": version.run_id,
-                    "timestamp": datetime.fromtimestamp(
-                        run.info.start_time / 1000, timezone.utc
-                    ).isoformat(),
-                    "algorithm": run.data.params.get("model_type", "Unknown"),
+                    "timestamp": datetime.fromtimestamp(ts_ms / 1000, timezone.utc).isoformat(),
+                    "algorithm": algo,
                     "val_mae": f"{mae:.4f} RPS" if mae is not None else None,
-                    "metrics": run.data.metrics,
-                    "tags": dict(version.tags),
+                    "metrics": metrics_map,
+                    "tags": tags,
                     "stage": "Production (@champion)"
                     if str(version.version) == aliases["champion"]
                     else "Staging (@challenger)"
@@ -891,6 +951,8 @@ workload_coordinator: Dict[str, Any] = {
     "daemon_current_state": None,
     "daemon_vus": None,
     "daemon_remaining_s": None,
+    "drift_generation": 0,
+    "drift_profile_params": {},
 }
 scenario_lock = threading.RLock()
 scenario_cancel = threading.Event()
@@ -1001,12 +1063,49 @@ def _job_result(job_name: str) -> Dict[str, Any]:
     return {}
 
 
-def _queue_workload(state: str):
-    workload_coordinator.update(
-        override_state=state,
-        override_id=max(int(time.time() * 1000), workload_coordinator["override_id"] + 1),
-        updated_at=datetime.now(timezone.utc).isoformat(),
+def _next_unseen_drift_params(generation: int) -> Dict[str, Any]:
+    """Build progressively shifted load parameters outside the active champion reference."""
+    baseline_rps = 24.0
+    try:
+        ref_path = _resolve_drift_reference_path()
+        if ref_path.exists():
+            series = pd.to_numeric(pd.read_csv(ref_path)["request_rate"], errors="coerce").dropna()
+            if len(series) > 0:
+                baseline_rps = float(series.mean())
+    except Exception:
+        pass
+    tier = (generation - 1) % 4
+    scale_vus = int(max(45, min(140, round(baseline_rps * (1.85 + 0.45 * tier) + tier * 15))))
+    think_tiers = (("0.04", "0.10"), ("0.025", "0.07"), ("0.015", "0.05"), ("0.01", "0.035"))
+    payload_bytes = min(16384, 3072 * (tier + 1))
+    patterns = (
+        "high_payload_surge",
+        "flash_saturation_shift",
+        "bimodal_step_wave",
+        "escalated_burst_shift",
     )
+    return {
+        "generation": generation,
+        "vus": scale_vus,
+        "think_min": think_tiers[tier][0],
+        "think_max": think_tiers[tier][1],
+        "payload_bytes": payload_bytes,
+        "pattern": patterns[tier],
+        "target_rps_hint": round(baseline_rps * (1.85 + 0.45 * tier), 1),
+    }
+
+
+def _queue_workload(state: str):
+    updates: Dict[str, Any] = {
+        "override_state": state,
+        "override_id": max(int(time.time() * 1000), workload_coordinator["override_id"] + 1),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if state == "DRIFT_ANOMALY":
+        next_gen = int(workload_coordinator.get("drift_generation", 0)) + 1
+        updates["drift_generation"] = next_gen
+        updates["drift_profile_params"] = _next_unseen_drift_params(next_gen)
+    workload_coordinator.update(updates)
 
 
 @app.post("/workload/heartbeat", dependencies=[Depends(authorize_write)])

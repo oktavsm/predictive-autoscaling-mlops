@@ -27,6 +27,11 @@ sudo tee /etc/caddy/Caddyfile <<'CADDY'
     }
 }
 
+# 0. Titip.In Marketplace Web Frontend
+titipin.me, www.titipin.me {
+    reverse_proxy 127.0.0.1:30081
+}
+
 # 1. Laravel E-Commerce Backend API
 api.titipin.me {
     reverse_proxy 127.0.0.1:30080
