@@ -178,6 +178,10 @@ def verify_inference_readiness(
     Menguji pemuatan dinamis model dari MLflow Model Registry dan mengeksekusi
     inferensi prediktif untuk menghitung rekomendasi replika pod Kubernetes.
     """
+    if tracking_uri:
+        mlflow.set_tracking_uri(tracking_uri)
+        mlflow.set_registry_uri(tracking_uri)
+
     model_uri = f"models:/{model_name}@{alias}"
     log.info("=" * 65)
     log.info("MEMULAI PENGUJIAN INFERENSI SERVING: %s", model_uri)

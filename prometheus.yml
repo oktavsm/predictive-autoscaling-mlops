@@ -1,0 +1,34 @@
+# ==============================================================================
+# Prometheus Scraper Configuration — Predictive Autoscaling MLOps (LK-11)
+# ==============================================================================
+# Scrapes all horizontally scaled MLflow model serving replicas via Docker DNS
+# service discovery alongside the FastAPI predictive autoscaler service.
+# ==============================================================================
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  external_labels:
+    environment: "docker-compose-lk11"
+    project: "predictive-autoscaling-mlops"
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "mlflow-model-serve"
+    metrics_path: "/metrics"
+    scrape_interval: 5s
+    dns_sd_configs:
+      - names:
+          - "mlflow-model-serve"
+        type: "A"
+        port: 8080
+        refresh_interval: 10s
+
+  - job_name: "mlops-inference-api"
+    metrics_path: "/metrics"
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["mlops-inference-api:8000"]
