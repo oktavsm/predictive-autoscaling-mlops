@@ -1,320 +1,214 @@
 # Predictive Autoscaling MLOps
 
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
-[![CI Quality Gate](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/ci.yml/badge.svg)](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/ci.yml)
-[![Kubernetes](https://img.shields.io/badge/kubernetes-v1.36+-326ce5.svg?logo=kubernetes&logoColor=white)](https://kubernetes.io/)
-[![Dev Container](https://img.shields.io/badge/codespaces-supported-success.svg?logo=github)](https://github.com/features/codespaces)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
-[![Tests: pytest](https://img.shields.io/badge/tests-8%20passed-brightgreen.svg)](tests/)
+[![MLOps CI/CD](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-ci.yaml/badge.svg?branch=main)](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-ci.yaml)
+[![MLOps Automation](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-automation.yaml/badge.svg?branch=main)](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-automation.yaml)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> A cloud-native MLOps platform for time-series workload forecasting and proactive autoscaling in Kubernetes.
+[![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![MLflow](https://img.shields.io/badge/MLflow-0194E2?logo=mlflow&logoColor=white)](https://mlflow.org/)
+[![DVC](https://img.shields.io/badge/DVC-945DD6?logo=dvc&logoColor=white)](https://dvc.org/)
+[![Kubernetes K3s](https://img.shields.io/badge/Kubernetes-K3s-326CE5?logo=kubernetes&logoColor=white)](https://k3s.io/)
+[![Prometheus](https://img.shields.io/badge/Prometheus-E6522C?logo=prometheus&logoColor=white)](https://prometheus.io/)
+[![Grafana](https://img.shields.io/badge/Grafana-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
+[![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yaml)
 
----
+Time-series workload forecasting and proactive Horizontal Pod Autoscaling (HPA) platform for containerized PHP-FPM microservices on Kubernetes.
 
-## 📌 The Problem: Reactive Autoscaling Lag
+Standard Kubernetes HPA reacts only after observed CPU or request metrics cross a configured threshold. Because pulling images, starting runtimes, and initializing application containers takes 30 to 90 seconds (measured mean around 45 seconds on our cluster), sudden traffic bursts saturate active pods before new replicas reach `Ready`. This project forecasts incoming request rate 60 seconds ahead (4 steps at 15-second intervals), exposes the trained model through FastAPI and horizontally replicated MLflow serving containers, monitors serving latency and Population Stability Index (PSI) data drift in Prometheus and Grafana, and feeds proactive replica recommendations to Kubernetes.
 
-Standard Kubernetes **Horizontal Pod Autoscaler (HPA)** is reactive: it triggers pod scaling only *after* resource utilization (e.g. CPU > 60%) or traffic thresholds have already been exceeded.
-
-In production containerized services:
-1. **Container Bootstrap Latency:** Pulling images, booting runtimes, and running framework initializations takes **30 to 90 seconds (observed mean ~45s)**.
-2. **SLO Violations:** During traffic surges (*spikes* or *flash crowds*), pods become saturated before new replicas can transition to `Ready`, causing sharp latency spikes ($p_{95} > 120\text{ms}$) and dropped connections.
-3. **Flapping & Inefficiency:** Reactive thresholds often oscillate during volatile traffic conditions, causing unnecessary resource churn.
-
-**The Solution:** This project bridges Machine Learning and Cloud-Native Operations to forecast incoming request rate **60 seconds into the future**, allowing Kubernetes to provision pod replicas *proactively before latency degrades*.
-
----
-
-## 🏗️ System Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Workload["Workload & Runtime"]
-        Client["Web / Clients"] --> Ingress["Caddy Reverse Proxy"]
-        k6["k6 Traffic Simulator"] --> Ingress
-        Ingress --> K8s["Kubernetes Service<br/>(Laravel Pods)"]
+    subgraph Workload["Target Application & Traffic"]
+        Client["Web Client / Users"] --> Proxy["Caddy Reverse Proxy"]
+        k6["k6 Load Generator"] --> Proxy
+        Proxy --> App["Kubernetes Service<br/>(Laravel PHP-FPM Pods)"]
     end
 
-    subgraph Observability["Telemetry Pipeline"]
-        K8s --> Prometheus["Prometheus Server"]
-        Ingress --> Prometheus
-        Prometheus --> Grafana["Grafana Dashboard"]
+    subgraph Telemetry["Observability & Storage"]
+        App --> Prom["Prometheus<br/>(5s / 15s Scrape)"]
+        Proxy --> Prom
+        Prom --> Graf["Grafana Dashboards"]
+        MinIO["MinIO S3<br/>(DVC & Artifacts)"]
     end
 
-    subgraph MLOps["MLOps Engine"]
-        Prometheus --> Ingest["Ingestion & ETL<br/>(DVC Tracked)"]
-        Ingest --> MLflow["MLflow Registry"]
-        MLflow --> FastAPI["FastAPI Inference<br/>(:8000/predict)"]
+    subgraph MLOps["Training, Registry & Serving"]
+        Prom --> ETL["Ingestion & Preprocessing<br/>(DVC Versioned)"]
+        ETL --> MinIO
+        ETL --> MLflow["MLflow Tracking<br/>& Model Registry"]
+        MinIO --> MLflow
+        MLflow --> API["FastAPI Inference API<br/>(:8000 /predict, /metrics)"]
+        MLflow --> Replicas["MLflow Model Serve (3x)<br/>(:8080 /invocations, /metrics)"]
+        API --> Prom
+        Replicas --> Prom
+        API --> Dash["Streamlit Ops Console<br/>(:8501)"]
     end
 
-    subgraph Scaling["Autoscaling Control"]
-        FastAPI --> Policy["Predictive Scaling Policy"]
-        Policy -->|"Proactive Replicas (t+60s)"| K8sHPA["Kubernetes HPA API"]
+    subgraph Control["Autoscaling Loop"]
+        API --> Policy["Predictive Scaling Policy<br/>(t+60s Horizon)"]
+        Policy --> K8s["Kubernetes Deployment / HPA"]
     end
 ```
 
----
+## Active Production Model
 
-## ✨ Key Features
+Model artifacts and metadata are tracked in the MLflow Model Registry under `predictive-autoscaler` with the `@champion` alias ([models/champion_model_metadata.json](models/champion_model_metadata.json), [models/model_registry_manifest.yaml](models/model_registry_manifest.yaml)).
 
-- **Empirically-Grounded Horizon:** Horizon length of **60 seconds (4 steps @ 15s)** was derived directly from measured HPA scale-up lag on a live multi-node Kubernetes cluster.
-- **Continuous Telemetry (Not Mock Data):** Ingests real metrics via Prometheus HTTP API (`request_rate`, `php_cpu_cores`, `php_memory_bytes`, `replicas`, `p95_latency`).
-- **Data Versioning & Lineage:** Integrated with **DVC (Data Version Control)** backed by S3/MinIO remote storage (`storage.titipin.me/mlops-dvc`).
-- **Reproducible Dev Environment:** Preconfigured **GitHub Codespaces** (`.devcontainer`) with exact pinned dependencies, pytest smoke tests, and linting.
-- **End-to-End Governance:** Multi-stage quality gates (`tests/test_dataset.py`), strict chronological train/val/test splits (70/15/15), and model lifecycle management via **MLflow**.
-- **Observability Stack:** Live dashboards in Grafana monitoring actual vs. predicted workload, scaling responsiveness, and data drift.
+| Property | Value |
+| :--- | :--- |
+| Registered model | `predictive-autoscaler` (`@champion`, Production) |
+| Algorithm | Tuned LightGBM Regressor (`learning_rate=0.03`, `n_estimators=200`, `max_depth=4`, `num_leaves=15`) |
+| Prediction horizon | 60 seconds (`target_rps_60s`, 4 steps at 15s) |
+| Validation MAE / RMSE | `2.2375 RPS` / `10.9783 RPS` |
+| Validation R2 | `0.8239` |
+| Mean scoring latency | `1.18 ms` (SLO budget: `<= 100 ms`) |
+| Input features (15) | `request_rate`, `php_cpu_cores`, `p95_latency_seconds`, `php_memory_mb`, lag features (`rps_lag1/2`, `cpu_lag1/2`), rolling stats (`rps_roll_mean_30s/60s`, `rps_roll_std_60s`), deltas (`rps_delta`, `cpu_delta`), `hour`, `minute` |
 
----
+## Quickstart (Docker Compose)
 
-## 🚀 Quickstart
-
-### Option 1: One-Click Development with GitHub Codespaces
-
-1. Open this repository on GitHub.
-2. Click **Code → Codespaces → Create codespace on main**.
-3. Wait for the dev container to finish initializing.
-4. Validate the environment:
-   ```bash
-   python --version       # Python 3.12.x
-   pytest -q              # 8 smoke tests passed
-   ruff check .           # All checks passed
-   ```
-5. Open and run [`notebooks/01_initial_eda.ipynb`](notebooks/01_initial_eda.ipynb) against the committed dataset.
-
-### Option 2: Local Setup
+The Compose stack runs 7 services (9 containers total, including 3 horizontally scaled MLflow model serving replicas, Prometheus with Docker DNS service discovery, and auto-provisioned Grafana dashboards).
 
 ```bash
-# 1. Clone repository
 git clone https://github.com/oktavsm/predictive-autoscaling-mlops.git
 cd predictive-autoscaling-mlops
 
-# 2. Setup virtual environment
+cp .env.example .env
+docker compose up -d --build --wait
+docker compose ps
+```
+
+### Local Service Endpoints
+
+| Service | URL | Notes |
+| :--- | :--- | :--- |
+| Grafana Observability | `http://localhost:3000/d/lk11-mlflow-observability` | Auto-provisioned Prometheus datasource and drift dashboard (credentials from `.env`) |
+| Prometheus UI & Targets | `http://localhost:9090/targets` | Scrapes all 3 `mlflow-model-serve` replicas via `dns_sd_configs` and `mlops-inference-api` every 5s ([prometheus.yml](prometheus.yml)) |
+| Streamlit Operations Console | `http://localhost:8501` | Cluster overview, workload injection, drift monitoring, and retraining controls |
+| FastAPI Inference API | `http://localhost:8000/docs` | `/health`, `/predict`, `/monitoring/drift`, `/metrics` |
+| MLflow Model Serve (3x) | `http://localhost:8081..8089/invocations` | Replicated pyfunc serving (`deploy.replicas: 3`) exposing `/ping`, `/invocations`, `/metrics` |
+| MLflow Tracking & Registry | `http://localhost:5000` | Experiment runs and `@champion` / `@challenger` model versions |
+| MinIO S3 Console / API | `http://localhost:9001` / `http://localhost:9000` | S3-compatible object storage for MLflow artifacts and DVC datasets |
+
+### Smoke Test & 3-Replica Drift Simulation
+
+```bash
+# Check inference API health and prediction
+curl -s http://localhost:8000/health
+curl -s -X POST http://localhost:8000/predict \
+  -H "Authorization: Bearer ${SERVICE_API_TOKEN:-local-compose-service-token}" \
+  -H "Content-Type: application/json" \
+  -d '{"request_rate": 28.5, "php_cpu_cores": 0.70, "p95_latency_seconds": 0.085, "php_memory_mb": 145.0}'
+
+# Verify Prometheus target discovery (3/3 model replicas + inference API + prometheus)
+curl -s http://localhost:9090/api/v1/targets
+
+# Run two-phase workload simulation across all 3 replicas (normal baseline -> drift surge)
+python3 scripts/simulate_lk11_workload.py --normal-seconds 45 --drift-seconds 45 --concurrency 6
+
+# Stop services while preserving named volumes
+docker compose down
+```
+
+## Local Development & Workflows
+
+Python 3.12 is required. A preconfigured `.devcontainer` is included for GitHub Codespaces.
+
+```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-
-# 3. Install pinned dependencies
 pip install --upgrade pip
 pip install -r requirements-dev.txt
 
-# 4. Verify test suite and code style
-pytest -q
 ruff check .
+ruff format --check .
+pytest -q
 ```
 
-### Option 3: Run Workload & Telemetry Ingestion
+Common operational commands are wrapped in [Makefile](Makefile):
 
 ```bash
-# Execute automated load sequence (steady, spike, periodic, gradual)
-bash scripts/run_workload_sequence.sh
+# Telemetry ingestion and feature engineering (requires Prometheus on localhost:9090)
+make ingest              # Extract latest metrics window into data/raw/
+make preprocess          # Build 15-feature + target_rps_60s matrix into data/processed/
 
-# Export observed metrics window from Prometheus
-python scripts/export_dataset.py \
-  --start "2026-09-11T08:30:00Z" \
-  --end "2026-09-11T09:30:00Z" \
-  --output src/data/raw/new_session.csv
+# Data versioning with DVC (MinIO S3 remote)
+make dvc-pull            # Fetch versioned datasets from remote storage
+make dvc-status          # Check local vs remote dataset state
+
+# Training, evaluation gate, and MLflow registry
+make train               # Train multi-model candidates (train.py --all)
+make eval-model          # Run SLO gate (MAE <= 5.0, RMSE <= 15.0, R2 >= 0.70, latency <= 100ms)
+make register-staging    # Register verified candidate to MLflow Staging
+make verify-model        # Verify serving readiness against 3 traffic profiles
+
+# Ephemeral 3-node AWS K3s cluster lifecycle
+make cluster-status      # Show EC2 node states and Cloudflare DNS status
+make cluster-up          # Provision/start K3s cluster, sync DNS, and deploy workloads
+make cluster-stop        # Stop EC2 instances while retaining EBS state
+make cluster-backup      # Back up PostgreSQL, SQLite, and MinIO metadata
+make cluster-destroy     # Tear down ephemeral AWS infrastructure
 ```
 
-### Option 4: Live Workload Target Preview (Frontend Web Client)
+## CI/CD Pipelines
 
-To preview the actual client application that serves as the primary source of user interactions and operational HTTP traffic:
+Two GitHub Actions workflows run automatically on pushes to `main` and `feat/**` as well as pull requests targeting `main`:
 
-```bash
-# Launch the containerized frontend preview on port 3000
-docker compose -f infrastructure/demo/docker-compose.demo.yml up -d
-```
+| Workflow | File | Stages |
+| :--- | :--- | :--- |
+| MLOps CI/CD Pipeline | [.github/workflows/mlops-ci.yaml](.github/workflows/mlops-ci.yaml) | Ruff lint & format check, telemetry data quality tests, preprocessing verification, multi-model training & serving readiness tests, and Docker Buildx image build check (`predictive-autoscaler:ci-latest`). |
+| MLOps Automation Pipeline | [.github/workflows/mlops-automation.yaml](.github/workflows/mlops-automation.yaml) | Automated testing (`ruff` + `pytest`), deterministic dataset preparation & training (`train.py --all`), SLO threshold evaluation gate (`val_mae <= 5.0`, `val_rmse <= 15.0`, `val_r2 >= 0.70`, `latency <= 100 ms`), and automated MLflow Staging registration with artifact upload. |
 
-- **Access URL:** Open [`http://localhost:3000`](http://localhost:3000) (or click the auto-forwarded port `3000` in GitHub Codespaces **Ports** tab).
-- **Workload Role:** Provides an interactive preview of the **Titip.in Web Client** (React + Vite SPA). User actions (browsing catalog, jastip orders, preloved listings) generate real API requests against the Kubernetes backend cluster, reflecting live workload variations in Prometheus and Grafana.
-- **Stop Preview:**
-  ```bash
-  docker compose -f infrastructure/demo/docker-compose.demo.yml down
-  ```
-
----
-
-### Option 5: Automated Data Ingestion Pipeline
-
-The ingestion pipeline collects live metrics from Prometheus and transforms them into an ML-ready dataset.
-
-```bash
-# Prerequisite: Prometheus port-forward must be active
-kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9090:9090 &
-
-# Step 1 — Ingest latest 30 minutes of metrics (timestamped, non-destructive)
-python src/ingest_data.py --minutes 30
-# Output: data/raw/metrics_YYYYMMDD_HHMMSS.csv
-
-# Step 2 — Preprocess latest raw file (clean + feature engineering)
-python src/preprocess.py
-# Output: data/processed/metrics_processed_YYYYMMDD_HHMMSS.csv
-
-# — OR specify explicit paths —
-python src/ingest_data.py --start 2026-09-27T10:00:00Z --end 2026-09-27T10:30:00Z
-python src/preprocess.py --input data/raw/metrics_20260927_100000.csv --output data/processed/out.csv
-```
-
-The preprocessed dataset includes 17 features:
-- **Raw metrics:** `request_rate`, `php_cpu_cores`, `php_memory_mb`, `replicas`, `p95_latency_seconds`
-- **Lag features:** `rps_lag1`, `rps_lag2`, `cpu_lag1`, `cpu_lag2`
-- **Rolling stats:** `rps_roll_mean_30s`, `rps_roll_mean_60s`, `rps_roll_std_60s`
-- **Delta features:** `rps_delta`, `cpu_delta`
-- **Temporal:** `hour`, `minute`
-- **Target variable:** `target_rps_60s` (request rate 60 seconds ahead — prediction horizon)
-
----
-
-### Option 6: Data Versioning with DVC & Continual Learning Lineage (LK-05)
-
-All raw (`data/raw/`) and preprocessed (`data/processed/`) datasets are version-controlled using **DVC (Data Version Control)** backed by **MinIO S3 Object Storage** (`https://storage.titipin.me/mlops-dvc`). This decouples large binary time-series data from Git, preventing repository bloating while preserving complete data lineage and reproducibility across training iterations.
-
-#### 1. Inisialisasi DVC & Konfigurasi Remote S3
-```bash
-# Inisialisasi DVC di repositori proyek (konfigurasi tercatat di Git: .dvc/config, .dvcignore)
-dvc init
-
-# Konfigurasi MinIO S3 remote storage luar sistem
-dvc remote add -d minio s3://mlops-dvc
-dvc remote modify minio endpointurl https://storage.titipin.me
-```
-
-#### 2. Pelacakan Dataset Awal (Baseline `v1.0-data`)
-```bash
-# Lacak dataset hasil pipeline LK-04 menggunakan DVC (membuat pointer .dvc & update data/.gitignore)
-dvc add data/raw data/processed
-git add data/raw.dvc data/processed.dvc data/.gitignore .dvc/config
-git commit -m "feat(lk05): initialize DVC and track initial dataset v1.0 with MinIO S3 remote"
-git tag -a v1.0-data -m "Release v1.0: Baseline telemetry dataset"
-dvc push
-```
-
-#### 3. Simulasi Continual Learning (Penambahan Data Telemetri Baru)
-```bash
-# Jalankan kembali pipeline ingesti untuk menarik observasi telemetri tambahan dari Prometheus
-python src/ingest_data.py --minutes 30
-python src/preprocess.py
-# Menghasilkan batch data baru (contoh: metrics_20260930_124503.csv & metrics_processed_20260930_124507.csv)
-```
-
-#### 4. Versioning Versi Baru (`v2.0-data`) & Pembaruan Hash
-```bash
-# Lakukan dvc add kembali pada direktori yang telah diperbarui
-dvc add data/raw data/processed
-
-# Perhatikan perubahan nilai hash MD5 pada berkas penunjuk teks .dvc
-git diff data/raw.dvc data/processed.dvc
-
-# Commit berkas penunjuk .dvc baru ke Git tanpa membawa file biner CSV
-git add data/raw.dvc data/processed.dvc
-git commit -m "feat(lk05): update dataset to v2.0 via continual learning pipeline and track diff"
-git tag -a v2.0-data -m "Release v2.0: Continual learning dataset"
-dvc push
-```
-
-#### 5. Audit dan Perbandingan Silsilah Data (`dvc diff` & `dvc status`)
-```bash
-# Audit perbedaan metadata antar dua versi dataset secara presisi
-dvc diff v1.0-data v2.0-data
-
-# Verifikasi sinkronisasi integritas data lokal dengan cloud storage MinIO
-dvc status
-# Output: "Data and pipelines are up to date."
-```
-
-#### 6. Pengambilan Data bagi Kontributor / CI/CD (`dvc pull`)
-```bash
-# Menarik binary dataset dari remote MinIO S3 berdasarkan hash pointer commit saat ini
-dvc pull
-```
-
-For complete technical architecture, MD5 Content-Addressable Storage (CAS), and time-travel guides, refer to [`docs/DATA_VERSIONING_DVC.md`](docs/DATA_VERSIONING_DVC.md) and [`docs/coursework/LK05_DATA_VERSIONING_DVC.md`](docs/coursework/LK05_DATA_VERSIONING_DVC.md).
-
----
-
-## 📁 Repository Structure
+## Repository Structure
 
 ```text
 predictive-autoscaling-mlops/
-├── .devcontainer/              # Reproducible GitHub Codespaces environment (Python 3.12, k6, kubectl)
-├── .github/workflows/          # Automated CI/CD pipelines (testing, linting, packaging)
-├── configs/                    # Grafana dashboards and system configurations
-├── data/                       # DVC-tracked datasets (data/raw/, data/processed/, .dvc pointers)
-├── docker/                     # Service Dockerfiles (Dashboard, MinIO, MLflow)
-├── docs/                       # Comprehensive technical documentation library & architecture
-│   ├── coursework/             # Academic laboratory reports (LK-01 s/d LK-14)
-│   ├── images/                 # Architecture diagrams and benchmark visual assets
-│   └── internal/               # Internal engineering notes, dictionary, and directory audit
-├── infrastructure/             # Infrastructure-as-Code (Kubernetes, Docker, Monitoring)
-│   ├── demo/                   # Demo frontend compose orchestration (port 3000)
-│   ├── docker/                 # Target application compose definition (Laravel, PostgreSQL, Redis)
-│   ├── kubernetes/             # Production K3s manifests (Deployments, HPA, Services, CronJobs)
-│   └── monitoring/             # Prometheus rules, Grafana dashboards, Alertmanager
-├── models/                     # Model registry metadata and champion model manifest
-├── notebooks/                  # Interactive EDA, feature correlation, and analysis
-├── reports/                    # Automated CI/CD artifacts (Trivy security, SHAP XAI, drift reports)
-├── scripts/                    # Operational automation, benchmarks, and data export utilities
-├── src/                        # Core Python application modules
-│   ├── dashboard/              # Streamlit real-time operational control console (app.py)
-│   ├── data/                   # Dataset loaders, demo metrics, and MinIO S3 sync utilities
-│   ├── features/               # Feature engineering definitions and documentation
-│   ├── inference/              # FastAPI model serving engine and K8s adapter (service.py)
-│   ├── models/                 # Model training (Optuna), evaluation, and MLflow registry
-│   ├── monitoring/             # Drift detection (PSI/KS), explainability (SHAP), FinOps calculator
-│   ├── pipeline/               # Continuous training, auto-ingestion, and autonomous retraining
-│   ├── scaling/                # Predictive autoscaler daemon and K8s patcher
-│   ├── ingest_data.py          # Prometheus telemetry window extraction CLI
-│   └── preprocess.py           # Feature matrix construction and missing value cleaner CLI
-├── tests/                      # Automated quality gates and unit tests (pytest)
-└── workloads/                  # Workload generation and traffic simulation suite
-    ├── k6/                     # Synthetic k6 benchmark scenarios (spike, steady, gradual, etc.)
-    └── load-generator/         # Remote VM load daemon systemd service and scenario scripts
+├── .devcontainer/              # GitHub Codespaces & VS Code Dev Container configuration
+├── .github/workflows/          # GitHub Actions CI/CD and automated training workflows
+├── configs/                    # Shared service and dashboard configuration files
+├── data/                       # DVC-tracked dataset pointers (raw.dvc, processed.dvc)
+├── docker/                     # Custom Dockerfiles (dashboard, MinIO, MLflow)
+├── docs/                       # Architecture, runbooks, benchmarks, and operational guides
+├── infrastructure/
+│   ├── demo/                   # Standalone frontend demo Compose stack
+│   ├── docker/                 # Target Laravel + PostgreSQL + Redis Compose definition
+│   ├── kubernetes/             # K3s manifests (Deployments, HPA, Services, CronJobs, Frontend)
+│   └── monitoring/             # Prometheus rules, K8s and Compose Grafana provisioning/dashboards
+├── models/                     # Champion model metadata and registry manifest
+├── notebooks/                  # Exploratory data analysis and feature inspection notebooks
+├── reports/                    # Evaluation gate, drift, SHAP explainability, and security reports
+├── scripts/                    # AWS cluster automation, backup/restore, and workload simulators
+├── src/
+│   ├── dashboard/              # Streamlit operational control console
+│   ├── data/                   # Dataset loaders, demo telemetry, and MinIO sync helpers
+│   ├── features/               # Feature engineering pipeline modules
+│   ├── inference/              # FastAPI inference engine (service.py) & MLflow serving server
+│   ├── models/                 # Training, evaluation gate, registry seeding, and registration
+│   ├── monitoring/             # PSI/KS drift detection, SHAP explainability, FinOps analysis
+│   ├── pipeline/               # Continuous training and autonomous drift retraining jobs
+│   ├── scaling/                # Predictive autoscaler controller and Kubernetes patcher
+│   ├── ingest_data.py          # Prometheus query window extraction CLI
+│   └── preprocess.py           # Feature matrix builder CLI
+├── tests/                      # Unit, dataset, registry, and inference API test suite
+├── workloads/                  # k6 traffic scenarios and load-generator daemon
+├── docker-compose.yaml         # 7-service local MLOps and observability stack
+├── prometheus.yml              # Prometheus scrape configuration with Docker DNS SD
+├── Makefile                    # Automation targets for dev, MLOps, Compose, and K3s lifecycle
+└── pyproject.toml              # Ruff and Pytest configuration
 ```
 
----
+## Documentation
 
-## 🛠️ Technology Stack
+| Area | Guides |
+| :--- | :--- |
+| Architecture & Decisions | [Architecture](docs/ARCHITECTURE.md), [Architecture Decision Records](docs/DECISIONS.md), [Environment & Deployment Strategy](docs/ENVIRONMENT_AND_DEPLOYMENT_STRATEGY.md) |
+| Data & Versioning | [Data Pipeline](docs/DATA_PIPELINE.md), [Ingestion & Preprocessing](docs/DATA_INGESTION_AND_PREPROCESSING.md), [DVC & MinIO Storage](docs/DATA_VERSIONING_DVC.md) |
+| Modeling & Automation | [MLflow Experiment Tracking](docs/EXPERIMENT_TRACKING_MLFLOW.md), [Model Registry](docs/MODEL_REGISTRY.md), [CI/CD & CT Design](docs/CICD_DESIGN.md), [Autonomous Drift Retraining](docs/AUTONOMOUS_DRIFT_RETRAINING.md) |
+| Serving & Observability | [Docker Compose Orchestration](docs/DOCKER_COMPOSE_ORCHESTRATION.md), [Kubernetes Predictive Autoscaling](docs/KUBERNETES_PREDICTIVE_AUTOSCALING.md), [Prometheus & Grafana Observability](docs/OBSERVABILITY_PROMETHEUS_GRAFANA.md), [Operations Dashboard Guide](docs/DASHBOARD_GUIDE.md) |
+| Infrastructure & Benchmarks | [Infrastructure Setup](docs/SETUP_GUIDE.md), [Ephemeral AWS Cluster](docs/EPHEMERAL_CLUSTER.md), [Cloudflare & Caddy Setup](docs/CLOUDFLARE_DOMAIN_SETUP.md), [Workload Generation](docs/WORKLOAD_GENERATION.md), [HPA vs Predictive Benchmark](docs/BENCHMARK_HPA_VS_PREDICTIVE.md), [FinOps & Cost Efficiency](docs/FINOPS_DAN_COST_EFFICIENCY.md) |
 
-| Domain | Tools / Technologies |
-|---|---|
-| **Target Application** | PHP Laravel (API Backend), React (Web Client) |
-| **Container & Orchestration** | Docker, Kubernetes (K3s), Horizontal Pod Autoscaler (HPA) |
-| **Telemetry & Observability** | Prometheus, Grafana, cAdvisor, kube-state-metrics |
-| **Load Testing** | Grafana k6 (HTTP API Scenarios) |
-| **Data Versioning** | DVC (Data Version Control), MinIO Object Storage (S3-compatible) |
-| **Experiment Tracking** | MLflow Tracking & Model Registry |
-| **Model Serving** | FastAPI, Uvicorn |
-| **Language & Testing** | Python 3.12, scikit-learn, pandas, pytest, ruff |
-| **CI/CD & Dev Environment** | GitHub Actions, GitHub Codespaces (Dev Containers) |
+## License
 
----
-
-## 📖 Documentation Index
-
-- **[System Architecture](docs/ARCHITECTURE.md):** Detailed component relationships, data flow, and scaling loops.
-- **[Data Pipeline Design](docs/DATA_PIPELINE.md):** Prometheus query parameters, ETL stages, and feature definitions.
-- **[Data Ingestion & Preprocessing Guide](docs/DATA_INGESTION_AND_PREPROCESSING.md):** Detailed technical code walkthrough for `ingest_data.py` and `preprocess.py`.
-- **[Data Versioning with DVC & MinIO](docs/DATA_VERSIONING_DVC.md):** Remote storage tracking, continual learning lineage, and diff audits.
-- **[Experiment Tracking & Modeling with MLflow](docs/EXPERIMENT_TRACKING_MLFLOW.md):** Multi-model training, horizon 60s forecasting, metrics evaluation, and champion selection.
-- **[Operational Telemetry & Audit Log](docs/PANDUAN_AUDIT_LOG_DAN_TELEMETRI_OPERASIONAL.md):** Real-time cluster audit, API call tracking, and pod scaling history.
-- **[DVC Lineage & MinIO Storage Guide](docs/PANDUAN_DVC_DAN_MINIO_STORAGE.md):** Content-addressable storage (CAS), MD5 hashing, and time-travel versioning.
-- **[Autonomous Drift Retraining Pipeline](docs/AUTONOMOUS_DRIFT_RETRAINING.md):** Closed-loop PSI monitoring, event-driven CT triggers, and zero-downtime hot reloads.
-- **[Panduan Lengkap Dashboard](docs/DASHBOARD_GUIDE.md):** Inventaris 9 workspace, section, card, grafik, tabel, tombol dan input; fungsi, efek aksi, akses operator, sumber data, serta alur penggunaan.
-- **[Dashboard Remediation & Live Verification](docs/dashboard-revamp/REMEDIATION_IMPLEMENTATION.md):** Functional controls, real training lifecycle, persistent artifacts, deployment evidence and rollback.
-- **[Dashboard Audit & Cluster Explorer](docs/dashboard-revamp/DASHBOARD_AUDIT_CLUSTER_EXPLORER.md):** API findings and improvement priorities, interactive node/pod inspection, system flows, validation and ConfigMap hot-deploy.
-- **[Dashboard Operations Hardening A–E](docs/dashboard-revamp/OPERATIONS_HARDENING.md):** Actual pod usage, SQLite/PVC history, operator/service tokens, inventory cache, frozen lifecycle duration and verified restart recovery.
-- **[HPA vs Predictive Autoscaler Benchmark](docs/BENCHMARK_HPA_VS_PREDICTIVE.md):** Empirical head-to-head performance under flash-sale spikes.
-- **[FinOps & Carbon Efficiency Analysis](docs/FINOPS_DAN_COST_EFFICIENCY.md):** Cloud cost calculations, vCPU savings, and carbon footprint reduction.
-- **[Integrated Alerting & Incident Management](docs/ALERTING_DAN_INCIDENT_MANAGEMENT.md):** Discord and Telegram dispatchers for operational anomalies.
-- **[Cloudflare Domain & Caddy Proxy Setup](docs/CLOUDFLARE_DOMAIN_SETUP.md):** Public domain mapping and Caddy configuration for web UI services.
-- **[Infrastructure Setup Guide](docs/SETUP_GUIDE.md):** Step-by-step guide for deploying K3s, monitoring, and backend services.
-- **[Live Demonstration Guide](docs/LIVE_DEMO_GUIDE.md):** Runbook for executing live traffic verification and observation.
-- **[Workload Generation Guide](docs/WORKLOAD_GENERATION.md):** k6 benchmark scenarios (steady, spike, gradual, periodic).
-- **[Codespace Setup Guide](docs/CODESPACE_SETUP.md):** Development workflow and port forwarding guide.
-- **[Remote VM & Infrastructure Automation](docs/REMOTE_VM_AUTOMATION.md):** Multi-node VM automation, systemd services, k6 load daemon, and in-cluster DVC sync runbook.
-- **[CI/CD & CT Workflow Design](docs/CICD_DESIGN.md):** Architecture for Continuous Integration, Delivery, and Training (MLOps).
-- **[Architecture Decision Records](docs/DECISIONS.md):** Log of major technical decisions and trade-offs.
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT License. See [LICENSE](LICENSE) for details.

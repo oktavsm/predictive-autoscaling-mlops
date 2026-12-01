@@ -4,6 +4,8 @@ import { check, sleep } from 'k6';
 const TARGET_URL = __ENV.TARGET_URL || 'https://api.titipin.me';
 const THINK_MIN = parseFloat(__ENV.THINK_MIN || '0.2');
 const THINK_MAX = parseFloat(__ENV.THINK_MAX || '0.8');
+const DRIFT_PAYLOAD_BYTES = parseInt(__ENV.DRIFT_PAYLOAD_BYTES || '2048', 10);
+const DRIFT_GENERATION = __ENV.DRIFT_GENERATION || '0';
 
 export const options = {
   discardResponseBodies: true,
@@ -21,14 +23,22 @@ const USER_AGENTS = [
 
 export default function () {
   const ua = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
-  const res = http.get(TARGET_URL, {
+  const endpoint = __ENV.DRIFT_MODE === '1'
+    ? `${TARGET_URL}/api/v1/jastip/listings?drift_gen=${DRIFT_GENERATION}`
+    : TARGET_URL;
+  const res = http.get(endpoint, {
     headers: {
       'User-Agent': ua,
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept': 'application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9,id;q=0.8',
       'X-Traffic-Source': 'cp-bcc-continuous-generator',
       'X-Traffic-Profile': __ENV.TRAFFIC_PROFILE || 'STEADY_NORMAL',
-      ...(__ENV.DRIFT_MODE === '1' ? {'X-Drift-Payload': 'x'.repeat(2048)} : {}),
+      ...(__ENV.DRIFT_MODE === '1'
+        ? {
+            'X-Drift-Generation': DRIFT_GENERATION,
+            'X-Drift-Payload': 'x'.repeat(Math.min(16384, Math.max(512, DRIFT_PAYLOAD_BYTES))),
+          }
+        : {}),
     },
     timeout: '8s',
   });

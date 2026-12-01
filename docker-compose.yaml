@@ -1,11 +1,14 @@
 # ==============================================================================
-# Docker Compose Orchestration — Predictive Autoscaling MLOps
+# Docker Compose Orchestration — Predictive Autoscaling MLOps (LK-09 / LK-10 / LK-11)
 # ==============================================================================
-# Orchestrates 4 unified microservices:
+# Orchestrates 7 unified microservices:
 #   1. minio                : MinIO S3 Object Storage & Console (:9000, :9001)
 #   2. mlflow-server        : MLflow Tracking & Model Registry Server (:5000)
 #   3. mlops-inference-api  : FastAPI Anticipatory Pod Autoscaler Service (:8000)
 #   4. mlops-dashboard      : Streamlit Interactive MLOps Control Dashboard (:8501)
+#   5. mlflow-model-serve   : 3-Replica Instrumented MLflow Serving API (:8081-8089 -> :8080)
+#   6. prometheus           : Prometheus Metrics Scraper & TSDB (:9090)
+#   7. grafana              : Grafana Operational & Drift Observability UI (:3000)
 # ==============================================================================
 
 name: predictive-autoscaling-mlops
@@ -43,15 +46,39 @@ services:
   # 2. MLflow Tracking & Model Registry Server
   # ----------------------------------------------------------------------------
   mlflow-server:
-    image: predictive-autoscaler:ci-latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mlflow
+    image: predictive-autoscaler-mlflow:latest
     container_name: mlops-mlflow-server
     restart: unless-stopped
-    command: ["mlflow", "server", "--backend-store-uri", "sqlite:////app/mlflow.db", "--default-artifact-root", "/app/mlruns", "--host", "0.0.0.0", "--port", "5000"]
+    command:
+      [
+        "mlflow",
+        "server",
+        "--backend-store-uri",
+        "sqlite:////mlflow/mlflow.db",
+        "--default-artifact-root",
+        "mlflow-artifacts:/",
+        "--artifacts-destination",
+        "/mlflow/mlruns",
+        "--serve-artifacts",
+        "--allowed-hosts",
+        "mlflow-server:5000,mlflow-server,mlops-mlflow-server:5000,localhost:5000,localhost,127.0.0.1:5000,127.0.0.1",
+        "--workers",
+        "1",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "5000",
+      ]
     ports:
       - "5000:5000"
     volumes:
-      - ./mlflow.db:/app/mlflow.db
-      - ./mlruns:/app/mlruns
+      - mlflow_data:/mlflow
+    depends_on:
+      minio:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:5000/health"]
       interval: 10s
@@ -71,15 +98,31 @@ services:
     image: predictive-autoscaler:ci-latest
     container_name: mlops-inference-api
     restart: unless-stopped
+    command:
+      [
+        "/bin/sh",
+        "-c",
+        "python -m src.models.seed_registry && exec python -m uvicorn src.inference.service:app --host 0.0.0.0 --port 8000",
+      ]
     ports:
       - "8000:8000"
     environment:
       MODEL_NAME: predictive-autoscaler
       MODEL_ALIAS: champion
-      MLFLOW_TRACKING_URI: sqlite:////app/mlflow.db
+      MLFLOW_TRACKING_URI: http://mlflow-server:5000
+      MINIO_ENDPOINT: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      OPERATIONS_DB_PATH: /var/lib/mlops/operations.sqlite
+      OPERATOR_API_TOKEN: ${OPERATOR_API_TOKEN:-local-compose-operator-token}
+      SERVICE_API_TOKEN: ${SERVICE_API_TOKEN:-local-compose-service-token}
       TARGET_RPS_PER_POD: 10.0
       MIN_REPLICAS: 1
       MAX_REPLICAS: 4
+      DRIFT_REFERENCE_PATH: /app/data/processed/metrics_demo_processed.csv
+    volumes:
+      - inference_state:/var/lib/mlops
+      - ./data/processed/metrics_demo_processed.csv:/app/data/processed/metrics_demo_processed.csv:ro
     depends_on:
       mlflow-server:
         condition: service_healthy
@@ -89,8 +132,8 @@ services:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 60s
+      retries: 10
+      start_period: 90s
     networks:
       - mlops-network
 
@@ -108,8 +151,10 @@ services:
       - "8501:8501"
     environment:
       INFERENCE_API_URL: http://mlops-inference-api:8000
+      INFERENCE_SERVICE_URL: http://mlops-inference-api:8000
       MLFLOW_URL: http://localhost:5000
       MINIO_URL: http://localhost:9001
+      PUBLIC_INFERENCE_DOCS: http://localhost:8000/docs
     depends_on:
       mlops-inference-api:
         condition: service_healthy
@@ -122,9 +167,127 @@ services:
     networks:
       - mlops-network
 
+  # ----------------------------------------------------------------------------
+  # 5. Replicated MLflow Model Serving API with Prometheus /metrics (LK-10 & LK-11)
+  # ----------------------------------------------------------------------------
+  mlflow-model-serve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: predictive-autoscaler:ci-latest
+    restart: unless-stopped
+    command:
+      [
+        "python",
+        "-m",
+        "uvicorn",
+        "src.inference.mlflow_model_server:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+      ]
+    ports:
+      - "8081-8089:8080"
+    environment:
+      MODEL_NAME: predictive-autoscaler
+      MODEL_ALIAS: champion
+      MLFLOW_TRACKING_URI: http://mlflow-server:5000
+      DRIFT_REFERENCE_PATH: /app/data/processed/metrics_demo_processed.csv
+      DRIFT_PSI_THRESHOLD: "0.20"
+    volumes:
+      - ./data/processed/metrics_demo_processed.csv:/app/data/processed/metrics_demo_processed.csv:ro
+    depends_on:
+      mlops-inference-api:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ping')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - mlops-network
+
+  # ----------------------------------------------------------------------------
+  # 6. Prometheus Time-Series Metrics Scraper (LK-11)
+  # ----------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: mlops-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      mlops-inference-api:
+        condition: service_healthy
+      mlflow-model-serve:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - mlops-network
+
+  # ----------------------------------------------------------------------------
+  # 7. Grafana Operational & Data Drift Observability Dashboard (LK-11)
+  # ----------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.2.2
+    container_name: mlops-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin123}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/lk11-mlflow-observability.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/monitoring/compose/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/compose/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    networks:
+      - mlops-network
+
 volumes:
   minio_data:
     name: mlops_minio_data
+  mlflow_data:
+    name: mlops_mlflow_data
+  inference_state:
+    name: mlops_inference_state
+  prometheus_data:
+    name: mlops_prometheus_data
+  grafana_data:
+    name: mlops_grafana_data
 
 networks:
   mlops-network:

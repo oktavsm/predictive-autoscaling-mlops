@@ -37,6 +37,7 @@ REMOTE_HEARTBEAT_URL = os.getenv(
 )
 
 LAST_SEEN_OVERRIDE_ID = 0
+PENDING_DRIFT_PARAMS: dict = {}
 
 # State Definitions: (vus_range, duration_range, think_time, desc)
 STATES = {
@@ -184,10 +185,14 @@ def check_override() -> Optional[str]:
                 ov_state = data.get("override_state")
                 if ov_id != LAST_SEEN_OVERRIDE_ID and ov_id > 0 and ov_state:
                     LAST_SEEN_OVERRIDE_ID = ov_id
+                    PENDING_DRIFT_PARAMS.clear()
+                    if isinstance(data.get("drift_profile_params"), dict):
+                        PENDING_DRIFT_PARAMS.update(data["drift_profile_params"])
                     logger.info(
-                        "Remote override triggered from Web Dashboard: ID=%s State=%s",
+                        "Remote override triggered from Web Dashboard: ID=%s State=%s Params=%s",
                         ov_id,
                         ov_state,
+                        PENDING_DRIFT_PARAMS or "default",
                     )
                     if ov_state in STATES:
                         return ov_state
@@ -224,11 +229,21 @@ def run_state(state_name: str) -> Optional[str]:
     vus = random.randint(*cfg["vus_range"])
     duration = random.randint(*cfg["duration_range"])
     think_min, think_max = cfg["think_time"]
+    drift_payload_bytes = 2048
+    drift_generation = 0
+
+    if state_name == "DRIFT_ANOMALY" and PENDING_DRIFT_PARAMS:
+        vus = int(PENDING_DRIFT_PARAMS.get("vus", vus))
+        think_min = str(PENDING_DRIFT_PARAMS.get("think_min", think_min))
+        think_max = str(PENDING_DRIFT_PARAMS.get("think_max", think_max))
+        drift_payload_bytes = int(PENDING_DRIFT_PARAMS.get("payload_bytes", drift_payload_bytes))
+        drift_generation = int(PENDING_DRIFT_PARAMS.get("generation", 1))
+        PENDING_DRIFT_PARAMS.clear()
 
     logger.info("=" * 70)
     logger.info("TRANSITION TO STATE: %s", state_name)
     logger.info("Description        : %s", cfg["desc"])
-    logger.info("Virtual Users (VUs): %d", vus)
+    logger.info("Virtual Users (VUs): %d (drift_gen=%d)", vus, drift_generation)
     logger.info("Duration           : %d seconds (~%.1f mins)", duration, duration / 60.0)
     logger.info("Target URL         : %s", TARGET_URL)
     logger.info("=" * 70)
@@ -251,6 +266,8 @@ def run_state(state_name: str) -> Optional[str]:
     env["THINK_MAX"] = think_max
     env["TRAFFIC_PROFILE"] = state_name
     env["DRIFT_MODE"] = "1" if state_name == "DRIFT_ANOMALY" else "0"
+    env["DRIFT_PAYLOAD_BYTES"] = str(drift_payload_bytes)
+    env["DRIFT_GENERATION"] = str(drift_generation)
 
     cmd = [
         "k6",

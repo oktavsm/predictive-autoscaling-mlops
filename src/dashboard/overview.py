@@ -92,9 +92,11 @@ def render_overview(base_url, palette, interval):
                 "Synthetic telemetry reported by the source. These are not measured results."
             )
         st.html(
-            f'<div role="status"><span class="status status-{state}">{status_label}</span>'
-            f' <span class="panel-note">Fetched {now.astimezone(WIB):%H:%M:%S} WIB · '
+            '<div class="telemetry-status-bar" role="status">'
+            f'<div class="telemetry-status-left"><span class="status status-{state}">{status_label}</span>'
+            f'<span class="panel-note">Fetched {now.astimezone(WIB):%H:%M:%S} WIB · '
             f"{len(rows)} validated samples</span></div>"
+            '<span class="telemetry-status-meta">Horizon +60s · Read-only telemetry</span></div>'
         )
         if state == "error":
             st.error(
@@ -254,7 +256,7 @@ def render_overview(base_url, palette, interval):
                             df["capacity_rps"] = df["observed_replicas"] * policy["capacity"]
                             chart += capacity
                         st.altair_chart(
-                            chart_style(chart, palette, 192),
+                            chart_style(chart, palette, 212),
                             width="stretch",
                             theme=None,
                             alt="Actual workload in blue, latest forecast at target time +60 seconds in teal, policy capacity dotted.",
@@ -316,7 +318,7 @@ def render_overview(base_url, palette, interval):
                                 .encode(y="maximum:Q")
                             )
                         st.altair_chart(
-                            chart_style(scaling, palette, 192),
+                            chart_style(scaling, palette, 212),
                             width="stretch",
                             theme=None,
                             alt="Observed replicas solid blue, recommendations dashed teal, runtime maximum dotted amber. This is not a pod readiness census.",
@@ -365,8 +367,10 @@ def render_overview(base_url, palette, interval):
                     try:
                         psi = number(drift["psi_score"])
                         cycles = number(drift["evaluated_cycles"])
+                        has_drift = drift.get("overall_drift_detected", False)
+                        drift_status_badge = "DRIFT DETECTED" if has_drift else "STABLE"
                         psi_text = (
-                            f"{psi:.3f} · {int(cycles)} cycles"
+                            f"{psi:.3f} ({drift_status_badge}) · {int(cycles)} cycles"
                             if cycles >= 3
                             else "Insufficient evidence (<3 cycles)"
                         )
@@ -376,6 +380,21 @@ def render_overview(base_url, palette, interval):
                     st.caption(
                         "PSI uses a demo/reference baseline. Health observation age is unknown."
                     )
+                    if isinstance(drift, dict) and drift.get("monitored_features"):
+                        with st.expander("Inspect feature drift breakdown (PSI)"):
+                            st.caption(
+                                "Per-feature PSI against reference baseline (threshold: 0.20):"
+                            )
+                            feature_items = [
+                                (
+                                    feat,
+                                    f"{f_info.get('psi', 0.0):.4f} · {'DRIFT' if f_info.get('has_drift') else 'STABLE'}",
+                                )
+                                for feat, f_info in drift.get("monitored_features", {}).items()
+                                if isinstance(f_info, dict)
+                            ]
+                            if feature_items:
+                                facts(feature_items)
                     with st.expander("Inspect model provenance"):
                         st.caption(
                             "Validation MAE is stored training metadata, not online error or proof of the serving model's quality. Health fetch time is not observation time."

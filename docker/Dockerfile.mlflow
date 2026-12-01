@@ -9,11 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir mlflow==3.16.1
+RUN pip install --no-cache-dir mlflow==3.16.1 && mkdir -p /mlflow/mlruns
 
 EXPOSE 5000
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://127.0.0.1:5000/health || exit 1
 
-CMD ["mlflow", "server", "--backend-store-uri", "sqlite:////app/mlflow.db", "--default-artifact-root", "/app/mlruns", "--host", "0.0.0.0", "--port", "5000"]
+CMD ["mlflow", "server", "--backend-store-uri", "sqlite:////mlflow/mlflow.db", "--default-artifact-root", "mlflow-artifacts:/", "--artifacts-destination", "/mlflow/mlruns", "--serve-artifacts", "--allowed-hosts", "*", "--host", "0.0.0.0", "--port", "5000"]

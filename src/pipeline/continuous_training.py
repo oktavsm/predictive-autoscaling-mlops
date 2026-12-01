@@ -238,6 +238,48 @@ class ContinuousTrainingPipeline:
             "holdout_rows": len(targets),
         }
 
+    def _update_active_reference(self, latest_proc_path: str) -> None:
+        """Persist updated champion reference distribution to MinIO for adaptive PSI."""
+        try:
+            from io import BytesIO
+
+            from src.data.minio_sync import get_minio_client
+
+            client, bucket = get_minio_client()
+            new_df = pd.read_csv(latest_proc_path)
+            base_df = pd.DataFrame()
+            try:
+                resp = client.get_object(bucket, "reference/active_reference.csv")
+                raw = resp.read()
+                resp.close()
+                resp.release_conn()
+                if raw:
+                    base_df = pd.read_csv(BytesIO(raw))
+            except Exception:
+                if len(new_df) < 100 and Path(self.ref_path).exists():
+                    base_df = pd.read_csv(self.ref_path)
+            combined = pd.concat([base_df, new_df], ignore_index=True)
+            if "timestamp" in combined.columns:
+                combined = combined.sort_values("timestamp").drop_duplicates(
+                    subset=["timestamp"], keep="last"
+                )
+            combined = combined.tail(1500)
+            payload = combined.to_csv(index=False).encode("utf-8")
+            client.put_object(
+                bucket,
+                "reference/active_reference.csv",
+                BytesIO(payload),
+                length=len(payload),
+                content_type="text/csv",
+            )
+            logger.info(
+                "Updated active champion drift reference in s3://%s/reference/active_reference.csv (%d rows)",
+                bucket,
+                len(combined),
+            )
+        except Exception as exc:
+            logger.warning("Could not update adaptive reference in MinIO: %s", exc)
+
     def execute_pipeline(self, force: bool = False, ingest_minutes: int = 1440) -> Dict[str, Any]:
         """Runs the complete Continuous Training cycle."""
         print("\n" + "=" * 75)
@@ -282,6 +324,9 @@ class ContinuousTrainingPipeline:
         print("\n[Step 2/3] Running Challenger vs Champion evaluation gate...")
         promo_res = self.promote_challenger_to_champion()
         print("✓ Champion model verified and promoted in MLflow Model Registry.")
+
+        if promo_res.get("status") == "PROMOTED":
+            self._update_active_reference(latest_proc)
 
         # Step 3: Zero-downtime hot reload
         print("\n[Step 3/3] Triggering zero-downtime hot reload on Inference Service...")
