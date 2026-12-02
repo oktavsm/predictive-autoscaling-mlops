@@ -2,6 +2,7 @@
 
 [![MLOps CI/CD](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-ci.yaml/badge.svg?branch=main)](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-ci.yaml)
 [![MLOps Automation](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-automation.yaml/badge.svg?branch=main)](https://github.com/oktavsm/predictive-autoscaling-mlops/actions/workflows/mlops-automation.yaml)
+[![Open in GitHub Codespaces](https://img.shields.io/badge/GitHub-Codespaces-181717?logo=github&logoColor=white)](https://codespaces.new/oktavsm/predictive-autoscaling-mlops?quickstart=1)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 

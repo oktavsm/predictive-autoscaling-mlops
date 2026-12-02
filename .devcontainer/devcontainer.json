@@ -3,35 +3,56 @@
   "build": {
     "dockerfile": "Dockerfile"
   },
-
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
   "features": {
     "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
       "installDockerBuildx": true,
       "installDockerComposeSwitch": true
     }
   },
-
-  "postCreateCommand": "python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt",
-
-  "forwardPorts": [3000, 8000, 8501],
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "forwardPorts": [3000, 5000, 8000, 8081, 8501, 9001, 9090],
   "portsAttributes": {
     "3000": {
-      "label": "Titip.in Web Demo (Workload Target)",
+      "label": "Grafana Observability Dashboard",
+      "onAutoForward": "notify",
+      "visibility": "private"
+    },
+    "5000": {
+      "label": "MLflow Tracking & Model Registry",
       "onAutoForward": "notify",
       "visibility": "private"
     },
     "8000": {
-      "label": "FastAPI development preview",
+      "label": "FastAPI Inference API",
       "onAutoForward": "notify",
       "visibility": "private"
     },
+    "8081": {
+      "label": "MLflow Model Serve Replica",
+      "onAutoForward": "silent",
+      "visibility": "private"
+    },
     "8501": {
-      "label": "Streamlit development preview",
+      "label": "Streamlit Operations Console",
+      "onAutoForward": "notify",
+      "visibility": "private"
+    },
+    "9001": {
+      "label": "MinIO S3 Console",
+      "onAutoForward": "silent",
+      "visibility": "private"
+    },
+    "9090": {
+      "label": "Prometheus UI & Targets",
       "onAutoForward": "notify",
       "visibility": "private"
     }
   },
-
   "customizations": {
     "vscode": {
       "extensions": [
@@ -51,6 +72,5 @@
       }
     }
   },
-
   "remoteUser": "vscode"
 }

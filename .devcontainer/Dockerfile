@@ -1,7 +1,10 @@
 FROM mcr.microsoft.com/devcontainers/python:1-3.12-bookworm
 
-# Remove expired upstream yarn repository to ensure apt-get update and features build cleanly
-RUN rm -f /etc/apt/sources.list.d/yarn.list
+# Remove expired upstream yarn repository so apt-get update and devcontainer features build cleanly
+RUN rm -f /etc/apt/sources.list.d/yarn.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install k6 load testing binary
 RUN curl -fsSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar -xz -C /tmp \

@@ -79,6 +79,9 @@ jobs:
     name: Model Quality Gate & Serving Readiness
     needs: [data-quality-tests]
     runs-on: ubuntu-latest
+    env:
+      MLFLOW_TRACKING_URI: "sqlite:///mlflow.db"
+      MLFLOW_EXPERIMENT_NAME: "predictive-autoscaling-workload"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
